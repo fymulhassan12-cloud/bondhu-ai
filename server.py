@@ -296,7 +296,7 @@ CHAT_PAGE = r"""<!DOCTYPE html>
 <header><div>🤖</div><div><b id="ainame">__NAME__</b><small>তোমার নিজের AI বন্ধু</small></div></header>
 <div id="chat"></div>
 <div id="chip"><span id="chiptext"></span><button onclick="clearAttach()">✖ সরাও</button></div>
-<form onsubmit="send(event)">
+<form onsubmit="doSend(event)">
   <button type="button" class="iconbtn" onclick="document.getElementById('file').click()" title="ফাইল পাঠাও">📎</button>
   <button type="button" class="iconbtn" id="micbtn" onclick="toggleMic()" title="ভয়েসে বলো">🎤</button>
   <input type="file" id="file" hidden accept="image/*,audio/*,video/*,application/pdf" onchange="onFile(this)">
@@ -401,7 +401,7 @@ CHAT_PAGE = r"""<!DOCTYPE html>
   }
   restore();
 
-  async function send(e){
+  async function doSend(e){
     e.preventDefault();
     const input = document.getElementById('text');
     const text = input.value.trim();
