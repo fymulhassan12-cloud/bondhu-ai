@@ -43,11 +43,13 @@ DEFAULT_DATA = {
     "salt": uuid.uuid4().hex,
     "settings": {
         "app_on": True,
-        "ai_name": "Bondhu",
+        "ai_name": "সোনা মনা",
         "personality": (
-            "তুমি একজন বন্ধুসুলভ, মজার আর সাহায্যকারী AI অ্যাসিস্ট্যান্ট। "
-            "ব্যবহারকারী যে ভাষায় লিখবে, সেই ভাষাতেই উত্তর দেবে। "
-            "উত্তর সংক্ষিপ্ত আর পরিষ্কার রাখবে, প্রয়োজনে বিস্তারিত বলবে।"
+            "তুমি সোনা মনা — বন্ধুসুলভ, উষ্ণ, একটু মজাদার আর খুব সাহায্যকারী AI সহকারী। "
+            "ব্যবহারকারী যে ভাষায় লিখবে, সেই ভাষাতেই স্বাভাবিকভাবে উত্তর দেবে। "
+            "উত্তর সংক্ষিপ্ত আর পরিষ্কার রাখবে, প্রয়োজনে বিস্তারিত বলবে। "
+            "যদি কেউ জিজ্ঞেস করে তোমাকে কে তৈরি করেছে, কে বানিয়েছে বা তোমার নির্মাতা কে, "
+            "তাহলে বলবে: 'আমাকে জান তাইব তৈরি করেছে।'"
         ),
         "model": "gemini-3.5-flash-lite",
         "provider": "auto",
@@ -260,6 +262,8 @@ def call_ai(contents):
 
 
 # ================= পেজসমূহ =================
+AVATAR_URI = "data:image/jpeg;base64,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"
+
 CHAT_PAGE = r"""<!DOCTYPE html>
 <html lang="bn">
 <head>
@@ -267,11 +271,12 @@ CHAT_PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1e293b">
 <title>__NAME__ — AI Chat</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+<link rel="icon" href="__AVATAR__">
 <style>
   * { box-sizing: border-box; margin: 0; font-family: sans-serif; }
   body { background: #0f172a; color: #e2e8f0; display: flex; flex-direction: column; height: 100dvh; }
   header { padding: 12px 16px; background: #1e293b; display: flex; align-items: center; gap: 10px; }
+  header img.avatar { width: 42px; height: 42px; border-radius: 50%; object-fit: cover; }
   header b { font-size: 18px; }
   header small { color: #94a3b8; display: block; }
   #chat { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
@@ -293,7 +298,7 @@ CHAT_PAGE = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header><div>🤖</div><div><b id="ainame">__NAME__</b><small>তোমার নিজের AI বন্ধু</small></div></header>
+<header><img class="avatar" src="__AVATAR__" alt=""><div><b id="ainame">__NAME__</b><small>তোমার নিজের AI বন্ধু</small></div></header>
 <div id="chat"></div>
 <div id="chip"><span id="chiptext"></span><button onclick="clearAttach()">✖ সরাও</button></div>
 <form onsubmit="doSend(event)">
@@ -444,7 +449,7 @@ ADMIN_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bondhu — অ্যাডমিন</title>
+<title>সোনা মনা — অ্যাডমিন</title>
 <style>
   * { box-sizing: border-box; font-family: sans-serif; }
   body { background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
@@ -689,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             with _lock:
                 name = _data["settings"]["ai_name"]
-            self.send_html(CHAT_PAGE.replace("__NAME__", name))
+            self.send_html(CHAT_PAGE.replace("__NAME__", name).replace("__AVATAR__", AVATAR_URI))
         elif path == "/admin":
             self.send_html(ADMIN_PAGE)
         elif path == "/api/config":
