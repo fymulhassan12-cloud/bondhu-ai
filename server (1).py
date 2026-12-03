@@ -1,0 +1,852 @@
+# -*- coding: utf-8 -*-
+"""
+Bondhu — পাবলিক AI চ্যাট সার্ভার
+================================
+সবার জন্য উন্মুক্ত চ্যাট ওয়েবসাইট + শুধু মালিকের জন্য অ্যাডমিন প্যানেল।
+Gemini API key থাকে শুধু সার্ভারের সিক্রেটে (env: GEMINI_API_KEY) — পেজে কখনো যায় না।
+ঐচ্ছিক: GROQ_API_KEY দিলে ফ্রি Groq (Llama) ব্রেইনও ব্যবহার করা যায় — অ্যাডমিন প্যানেলে প্রোভাইডার বাছা যায়।
+
+চালানো:
+    GEMINI_API_KEY=তোমার_key ADMIN_PASSWORD=তোমার_পাসওয়ার্ড python server.py
+    চ্যাট:  http://localhost:8000/
+    অ্যাডমিন: http://localhost:8000/admin
+
+কোনো অতিরিক্ত লাইব্রেরি লাগে না — শুধু Python 3।
+ডেটা (সেটিংস, হিসাব, লগ) থাকে data.json ফাইলে, একই ফোল্ডারে।
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ================= কনফিগ (env থেকে) =================
+API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+PORT = int(os.environ.get("PORT", "8000"))
+DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
+
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+# আনুমানিক দাম (USD, প্রতি ১০ লাখ টোকেন) — শুধু খরচের হিসাব দেখানোর জন্য
+PRICE_IN, PRICE_OUT = 0.30, 2.50
+MAX_BODY = 22 * 1024 * 1024  # অ্যাটাচমেন্টসহ রিকোয়েস্টের সর্বোচ্চ সাইজ
+
+DEFAULT_DATA = {
+    "salt": uuid.uuid4().hex,
+    "settings": {
+        "app_on": True,
+        "ai_name": "Bondhu",
+        "personality": (
+            "তুমি একজন বন্ধুসুলভ, মজার আর সাহায্যকারী AI অ্যাসিস্ট্যান্ট। "
+            "ব্যবহারকারী যে ভাষায় লিখবে, সেই ভাষাতেই উত্তর দেবে। "
+            "উত্তর সংক্ষিপ্ত আর পরিষ্কার রাখবে, প্রয়োজনে বিস্তারিত বলবে।"
+        ),
+        "model": "gemini-3.5-flash-lite",
+        "provider": "auto",
+        "groq_model": "openai/gpt-oss-120b",
+        "tool_search": True,
+        "tool_url": True,
+        "tool_code": False,
+        "per_visitor_daily": 20,
+        "global_daily_cap": 500,
+        "daily_budget_usd": 2.0,
+    },
+    "days": {},      # "2026-12-03": {"messages": n, "cost": usd, "visitors": {vid: count}}
+    "blocks": {"visitors": [], "ips": []},
+    "log": [],       # শেষ ২০০টা: {"t": সময়, "vid":..., "ip":..., "text": প্রথম ১২০ অক্ষর}
+}
+
+_lock = threading.Lock()
+_data = None
+
+
+def load_data():
+    global _data
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, encoding="utf-8") as f:
+                _data = json.load(f)
+            for k, v in DEFAULT_DATA.items():
+                _data.setdefault(k, v)
+            for k, v in DEFAULT_DATA["settings"].items():
+                _data["settings"].setdefault(k, v)
+            return
+        except Exception:
+            pass
+    _data = json.loads(json.dumps(DEFAULT_DATA))
+    save_data()
+
+
+def save_data():
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_data, f, ensure_ascii=False)
+    os.replace(tmp, DATA_FILE)
+
+
+def today():
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def day_stats(day=None):
+    day = day or today()
+    return _data["days"].setdefault(day, {"messages": 0, "cost": 0.0, "visitors": {}})
+
+
+# ================= Gemini কল =================
+def call_gemini(contents):
+    """(reply, usage) ফেরত দেয়; ব্যর্থ হলে (None, error_message)।"""
+    s = _data["settings"]
+    models = []
+    for m in [s["model"]] + FALLBACK_MODELS:
+        if m not in models:
+            models.append(m)
+    tools = []
+    if s["tool_search"]:
+        tools.append({"google_search": {}})
+    if s["tool_url"]:
+        tools.append({"url_context": {}})
+    if s["tool_code"]:
+        tools.append({"code_execution": {}})
+
+    last_err = "অজানা সমস্যা"
+    for model in models:
+        for variant in range(3):  # 0=পুরো, 1=thinking ছাড়া, 2=tools ছাড়া
+            body = {
+                "system_instruction": {
+                    "parts": [{"text": f"তোমার নাম {s['ai_name']}। {s['personality']}"}]
+                },
+                "contents": contents,
+                "generationConfig": {"maxOutputTokens": 8192},
+            }
+            if variant < 2:
+                body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "high"}
+            if tools and variant < 1:
+                body["tools"] = tools
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-goog-api-key": API_KEY},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                cand = data["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in cand)
+                usage = data.get("usageMetadata", {})
+                return text, usage
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "ignore")
+                last_err = detail[:400]
+                if e.code == 429:
+                    return None, "QUOTA"
+                if e.code == 404 or "no longer available" in detail or "not found" in detail.lower():
+                    break  # পরের মডেল
+                if e.code == 400 and variant < 2:
+                    continue  # thinking/tools ছাড়া আবার
+                return None, last_err
+            except Exception as e:
+                return None, f"সংযোগে সমস্যা: {e}"
+    return None, last_err
+
+
+def est_cost(usage):
+    pin = usage.get("promptTokenCount", 0)
+    pout = usage.get("candidatesTokenCount", 0)
+    return pin * PRICE_IN / 1e6 + pout * PRICE_OUT / 1e6
+
+
+# ================= Groq কল (ফ্রি বিকল্প ব্রেইন) =================
+GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+
+
+def effective_provider():
+    p = _data["settings"].get("provider", "auto")
+    if p == "groq" and GROQ_API_KEY:
+        return "groq"
+    if p == "gemini" and API_KEY:
+        return "gemini"
+    if GROQ_API_KEY:
+        return "groq"
+    return "gemini"
+
+
+def call_groq(contents):
+    """Groq (Llama) কল — (reply, usage) ফেরত দেয়; ব্যর্থ হলে (None, error)। খরচ ০ (ফ্রি টায়ার)।"""
+    s = _data["settings"]
+    messages = [{"role": "system", "content": f"তোমার নাম {s['ai_name']}। {s['personality']}"}]
+    has_image = False
+    for c in contents:
+        role = "assistant" if c.get("role") == "model" else "user"
+        texts, images = [], []
+        for p in c.get("parts", []):
+            if p.get("text"):
+                texts.append(p["text"])
+            elif p.get("inline_data"):
+                d_ = p["inline_data"]
+                if str(d_.get("mime_type", "")).startswith("image/"):
+                    images.append(d_)
+                else:
+                    texts.append("(একটি ফাইল সংযুক্ত ছিল, কিন্তু এই মডেলে ফাইলটি খোলা যাচ্ছে না — শুধু ছবি পাঠানো যাবে।)")
+        if images:
+            has_image = True
+            content = []
+            if texts:
+                content.append({"type": "text", "text": "\n".join(texts)})
+            for d_ in images:
+                content.append({"type": "image_url", "image_url": {
+                    "url": f"data:{d_['mime_type']};base64,{d_['data']}"}})
+            messages.append({"role": role, "content": content})
+        elif texts:
+            messages.append({"role": role, "content": "\n".join(texts)})
+    model = GROQ_VISION_MODEL if has_image else s.get("groq_model", "openai/gpt-oss-120b")
+    result = _groq_once(model, messages)
+    if result[0] is None and has_image:
+        # ছবির মডেল ব্যর্থ হলে ছবি ছাড়াই মূল মডেলে আবার চেষ্টা
+        plain = []
+        for m in messages:
+            if isinstance(m.get("content"), list):
+                txt = " ".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")
+                plain.append({"role": m["role"], "content": (txt + " (একটি ছবি সংযুক্ত ছিল, কিন্তু ছবিটি দেখা যাচ্ছে না।)").strip()})
+            else:
+                plain.append(m)
+        result = _groq_once(s.get("groq_model", "openai/gpt-oss-120b"), plain)
+    return result
+
+
+def _groq_once(model, messages):
+    body = {"model": model, "messages": messages, "max_tokens": 8192, "temperature": 0.7}
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_API_KEY}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["choices"][0]["message"]["content"]
+        u = data.get("usage", {})
+        usage = {"promptTokenCount": u.get("prompt_tokens", 0),
+                 "candidatesTokenCount": u.get("completion_tokens", 0)}
+        return text, usage
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")
+        if e.code == 429:
+            return None, "QUOTA"
+        return None, detail[:400]
+    except Exception as e:
+        return None, f"সংযোগে সমস্যা: {e}"
+
+
+def call_ai(contents):
+    """(reply, usage, provider) — সক্রিয় প্রোভাইডার অনুযায়ী কল করে।"""
+    prov = effective_provider()
+    if prov == "groq":
+        reply, usage = call_groq(contents)
+        return reply, usage, prov
+    reply, usage = call_gemini(contents)
+    return reply, usage, prov
+
+
+# ================= পেজসমূহ =================
+CHAT_PAGE = r"""<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1e293b">
+<title>__NAME__ — AI Chat</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+<style>
+  * { box-sizing: border-box; margin: 0; font-family: sans-serif; }
+  body { background: #0f172a; color: #e2e8f0; display: flex; flex-direction: column; height: 100dvh; }
+  header { padding: 12px 16px; background: #1e293b; display: flex; align-items: center; gap: 10px; }
+  header b { font-size: 18px; }
+  header small { color: #94a3b8; display: block; }
+  #chat { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 84%; padding: 10px 14px; border-radius: 16px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .me { align-self: flex-end; background: #2563eb; color: #fff; border-bottom-right-radius: 4px; }
+  .ai { align-self: flex-start; background: #1e293b; border-bottom-left-radius: 4px; }
+  .ai p { margin: 4px 0; } .ai ul, .ai ol { margin: 4px 0 4px 20px; }
+  .ai code { background: #0f172a; padding: 1px 5px; border-radius: 4px; }
+  .ai pre { background: #0f172a; padding: 10px; border-radius: 8px; overflow-x: auto; margin: 6px 0; }
+  .tools { align-self: flex-start; margin-top: -6px; display: flex; gap: 6px; }
+  .tools button { background: #334155; color: #e2e8f0; border: 0; border-radius: 12px; padding: 3px 10px; font-size: 12px; }
+  #chip { display: none; margin: 0 12px; padding: 8px 12px; background: #16213a; border-radius: 10px; font-size: 14px; }
+  #chip button { float: right; background: none; border: 0; color: #f87171; font-size: 14px; }
+  form { display: flex; gap: 8px; padding: 12px; background: #1e293b; align-items: center; }
+  form input[type=text] { flex: 1; padding: 12px; border-radius: 24px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; font-size: 16px; }
+  .iconbtn { width: 44px; height: 44px; border-radius: 50%; border: 1px solid #334155; background: #0f172a; font-size: 19px; }
+  #send { padding: 12px 18px; border-radius: 24px; border: 0; background: #2563eb; color: #fff; font-size: 16px; }
+  .rec { background: #dc2626 !important; color: #fff; }
+</style>
+</head>
+<body>
+<header><div>🤖</div><div><b id="ainame">__NAME__</b><small>তোমার নিজের AI বন্ধু</small></div></header>
+<div id="chat"></div>
+<div id="chip"><span id="chiptext"></span><button onclick="clearAttach()">✖ সরাও</button></div>
+<form onsubmit="send(event)">
+  <button type="button" class="iconbtn" onclick="document.getElementById('file').click()" title="ফাইল পাঠাও">📎</button>
+  <button type="button" class="iconbtn" id="micbtn" onclick="toggleMic()" title="ভয়েসে বলো">🎤</button>
+  <input type="file" id="file" hidden accept="image/*,audio/*,video/*,application/pdf" onchange="onFile(this)">
+  <input type="text" id="text" placeholder="কিছু লিখো..." autocomplete="off">
+  <button id="send">পাঠাও</button>
+</form>
+<script>
+  const AI_NAME = "__NAME__";
+  const chat = document.getElementById('chat');
+  let history = [];
+  try { history = JSON.parse(localStorage.getItem('bondhu_pub_history') || '[]'); } catch(e) { history = []; }
+  let attach = null, recorder = null, chunks = [];
+
+  function esc(t){ return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function md(t){
+    t = esc(t);
+    t = t.replace(/```([\s\S]*?)```/g, (m,c)=>'<pre>'+c.trim()+'</pre>');
+    t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+    t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+    t = t.replace(/^#{1,3} (.*)$/gm, '<p><b>$1</b></p>');
+    t = t.replace(/^\s*[-•] (.*)$/gm, '• $1');
+    t = t.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '<a href="$2" target="_blank" style="color:#93c5fd">$1</a>');
+    return t.split(/\n{2,}/).map(p=>'<p>'+p.replace(/\n/g,'<br>')+'</p>').join('');
+  }
+  function addUser(text, label){
+    const d = document.createElement('div');
+    d.className = 'msg me'; d.textContent = label || text;
+    chat.appendChild(d); chat.scrollTop = chat.scrollHeight;
+  }
+  function addAI(text){
+    const wrap = document.createElement('div');
+    const d = document.createElement('div');
+    d.className = 'msg ai'; d.innerHTML = md(text);
+    wrap.appendChild(d);
+    const tools = document.createElement('div'); tools.className = 'tools';
+    const sp = document.createElement('button'); sp.textContent = '🔊 শোনো';
+    sp.onclick = ()=>speak(text);
+    const cp = document.createElement('button'); cp.textContent = '📋 কপি';
+    cp.onclick = ()=>{ navigator.clipboard.writeText(text); cp.textContent = '✅ হয়েছে'; setTimeout(()=>cp.textContent='📋 কপি',1500); };
+    tools.appendChild(sp); tools.appendChild(cp);
+    wrap.appendChild(tools);
+    chat.appendChild(wrap); chat.scrollTop = chat.scrollHeight;
+    return d;
+  }
+  function speak(text){
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text.replace(/[*#`•]/g,''));
+      const v = speechSynthesis.getVoices().find(v=>v.lang && v.lang.startsWith('bn'));
+      if (v) u.voice = v;
+      speechSynthesis.speak(u);
+    } catch(e){}
+  }
+  function onFile(inp){
+    const f = inp.files[0]; inp.value = '';
+    if (!f) return;
+    if (f.size > 15*1024*1024) { alert('ফাইলটা ১৫ MB-এর বেশি বড়! ছোট ফাইল দাও।'); return; }
+    const r = new FileReader();
+    r.onload = ()=>{
+      attach = { mime_type: f.type || 'application/octet-stream', data: r.result.split(',')[1], name: f.name };
+      document.getElementById('chiptext').textContent = '📎 ' + f.name;
+      document.getElementById('chip').style.display = 'block';
+    };
+    r.readAsDataURL(f);
+  }
+  function clearAttach(){ attach = null; document.getElementById('chip').style.display = 'none'; }
+  async function toggleMic(){
+    const btn = document.getElementById('micbtn');
+    if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      chunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = e=>chunks.push(e.data);
+      recorder.onstop = ()=>{
+        stream.getTracks().forEach(t=>t.stop());
+        btn.classList.remove('rec'); btn.textContent = '🎤';
+        const blob = new Blob(chunks, {type: recorder.mimeType || 'audio/webm'});
+        const r = new FileReader();
+        r.onload = ()=>{
+          attach = { mime_type: blob.type, data: r.result.split(',')[1], name: 'ভয়েস মেসেজ' };
+          document.getElementById('chiptext').textContent = '🎤 ভয়েস মেসেজ তৈরি — পাঠাও চাপো';
+          document.getElementById('chip').style.display = 'block';
+        };
+        r.readAsDataURL(blob);
+      };
+      recorder.start(); btn.classList.add('rec'); btn.textContent = '⏹️';
+    } catch(e) { alert('মাইক্রোফোনের অনুমতি পাইনি।'); }
+  }
+  function saveHist(){ try { localStorage.setItem('bondhu_pub_history', JSON.stringify(history.slice(-200))); } catch(e){} }
+  function restore(){
+    chat.innerHTML = '';
+    if (!history.length) {
+      const d = document.createElement('div'); d.className = 'msg ai';
+      d.textContent = 'আসসালামু আলাইকুম! আমি ' + AI_NAME + ', তোমার নিজের AI। আমাকে কিছু জিজ্ঞেস করো।';
+      chat.appendChild(d); return;
+    }
+    history.forEach(h=>{
+      const txt = (h.parts.find(p=>p.text)||{}).text || (h.parts.some(p=>p.inline_data) ? '📎 ফাইল' : '');
+      if (h.role === 'user') addUser(txt); else addAI(txt);
+    });
+  }
+  restore();
+
+  async function send(e){
+    e.preventDefault();
+    const input = document.getElementById('text');
+    const text = input.value.trim();
+    if (!text && !attach) return;
+    input.value = '';
+    addUser(text, attach ? (text ? text + '  📎' : '📎 ' + attach.name) : text);
+    const parts = [];
+    if (text) parts.push({text});
+    if (attach) parts.push({inline_data: {mime_type: attach.mime_type, data: attach.data}});
+    if (!parts.length) parts.push({text: 'এই ফাইলটা দেখে বলো।'});
+    const sentAttach = attach; clearAttach();
+    const wait = addAI('ভাবছি...');
+    try {
+      const r = await fetch('/api/chat', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({history: history.slice(-40), parts})
+      });
+      const data = await r.json();
+      if (!r.ok) { wait.innerHTML = md('⚠️ ' + (data.error || 'সমস্যা হয়েছে')); return; }
+      history.push({role:'user', parts: parts.map(p=>p.text?{text:p.text}:{inline_data:p.inline_data})});
+      history.push({role:'model', parts: [{text: data.reply}]});
+      saveHist();
+      wait.innerHTML = md(data.reply);
+      const tools = wait.parentElement.querySelector('.tools');
+      if (tools) {
+        tools.children[0].onclick = ()=>speak(data.reply);
+        tools.children[1].onclick = ()=>navigator.clipboard.writeText(data.reply);
+      }
+    } catch(err) {
+      wait.innerHTML = md('⚠️ ইন্টারনেট সংযোগে সমস্যা হয়েছে। আবার চেষ্টা করো।');
+    }
+    chat.scrollTop = chat.scrollHeight;
+  }
+</script>
+</body>
+</html>"""
+
+ADMIN_PAGE = r"""<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bondhu — অ্যাডমিন</title>
+<style>
+  * { box-sizing: border-box; font-family: sans-serif; }
+  body { background: #0f172a; color: #e2e8f0; margin: 0; padding: 16px; }
+  .card { background: #1e293b; border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  h2 { margin: 4px 0 10px; font-size: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .stat { background: #0f172a; border-radius: 10px; padding: 12px; text-align: center; }
+  .stat b { font-size: 22px; display: block; }
+  .stat span { color: #94a3b8; font-size: 13px; }
+  label { display: block; margin: 10px 0 4px; color: #cbd5e1; font-size: 14px; }
+  input[type=text], input[type=password], input[type=number], textarea, select {
+    width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #334155;
+    background: #0f172a; color: #e2e8f0; font-size: 15px; }
+  textarea { min-height: 70px; }
+  .row { display: flex; gap: 10px; } .row > div { flex: 1; }
+  .chk { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .chk input { width: 20px; height: 20px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 10px; padding: 11px 18px; font-size: 15px; margin-top: 12px; }
+  button.red { background: #b91c1c; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { border-bottom: 1px solid #334155; padding: 6px 4px; text-align: left; vertical-align: top; }
+  .small { color: #94a3b8; font-size: 13px; }
+  #login { max-width: 380px; margin: 12vh auto 0; }
+  .ok { color: #4ade80; }
+</style>
+</head>
+<body>
+<div id="login" class="card" style="display:none">
+  <h2>🔐 অ্যাডমিন লগইন</h2>
+  <label>পাসওয়ার্ড</label>
+  <input type="password" id="pw" placeholder="তোমার অ্যাডমিন পাসওয়ার্ড">
+  <button onclick="doLogin()">লগইন</button>
+  <p id="loginmsg" class="small"></p>
+</div>
+
+<div id="panel" style="display:none; max-width:760px; margin:0 auto;">
+  <div class="card">
+    <h2>📊 আজকের হিসাব</h2>
+    <div class="grid">
+      <div class="stat"><b id="st_msg">–</b><span>আজকের মেসেজ</span></div>
+      <div class="stat"><b id="st_vis">–</b><span>আজকের ভিজিটর</span></div>
+      <div class="stat"><b id="st_cost">–</b><span>আনুমানিক খরচ (আজ)</span></div>
+      <div class="stat"><b id="st_total">–</b><span>সর্বমোট মেসেজ</span></div>
+    </div>
+    <p class="small" id="st_state"></p>
+    <button class="red" onclick="doLogout()">লগআউট</button>
+  </div>
+
+  <div class="card">
+    <h2>⚙️ সেটিংস</h2>
+    <div class="chk"><input type="checkbox" id="s_on"><label style="margin:0">অ্যাপ চালু আছে</label></div>
+    <label>AI-এর নাম</label><input type="text" id="s_name">
+    <label>AI-এর স্বভাব / নির্দেশনা</label><textarea id="s_pers"></textarea>
+    <label>মডেল</label>
+    <select id="s_model">
+      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (দ্রুত, সস্তা)</option>
+      <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite</option>
+      <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
+    </select>
+    <label>AI প্রোভাইডার</label>
+    <select id="s_provider">
+      <option value="auto">Auto — Groq key থাকলে Groq, না হলে Gemini</option>
+      <option value="groq">Groq (ফ্রি, Llama)</option>
+      <option value="gemini">Gemini (Google)</option>
+    </select>
+    <label>Groq মডেল</label>
+    <select id="s_groq_model">
+      <option value="openai/gpt-oss-120b">GPT-OSS 120B (সেরা, ফ্রি)</option>
+      <option value="openai/gpt-oss-20b">GPT-OSS 20B (দ্রুত, ফ্রি)</option>
+      <option value="llama-3.3-70b-versatile">Llama 3.3 70B</option>
+      <option value="llama-3.1-8b-instant">Llama 3.1 8B</option>
+    </select>
+    <p class="small">Groq চললে ছবি পাঠালে নিজে নিজেই Llama 4 Scout মডেল চলবে। সার্চ/লিংক/কোড টুল শুধু Gemini-তে কাজ করে।</p>
+    <div class="chk"><input type="checkbox" id="s_search"><label style="margin:0">🌐 ইন্টারনেট সার্চ</label></div>
+    <div class="chk"><input type="checkbox" id="s_url"><label style="margin:0">🔗 লিংক পড়া</label></div>
+    <div class="chk"><input type="checkbox" id="s_code"><label style="margin:0">🧮 কোড চালানো</label></div>
+    <div class="row">
+      <div><label>প্রতি ভিজিটর দৈনিক লিমিট</label><input type="number" id="s_pv" min="1"></div>
+      <div><label>সবার মিলিয়ে দৈনিক সিলিং (মেসেজ)</label><input type="number" id="s_cap" min="1"></div>
+      <div><label>দৈনিক বাজেট সিলিং ($)</label><input type="number" id="s_budget" min="0" step="0.1"></div>
+    </div>
+    <button onclick="saveSettings()">💾 সেভ করো</button>
+    <span id="savemsg" class="ok"></span>
+  </div>
+
+  <div class="card">
+    <h2>🚫 ব্লক তালিকা</h2>
+    <p class="small">ব্লক করা ভিজিটর/IP আর মেসেজ পাঠাতে পারবে না। লগ থেকে কপি করে বসাও।</p>
+    <div class="row">
+      <div><input type="text" id="b_vid" placeholder="ভিজিটর ID"></div>
+      <div><input type="text" id="b_ip" placeholder="IP ঠিকানা"></div>
+    </div>
+    <button class="red" onclick="doBlock()">ব্লক করো</button>
+    <button onclick="doUnblock()">আনব্লক করো</button>
+    <p class="small" id="blocklist"></p>
+  </div>
+
+  <div class="card">
+    <h2>📝 সাম্প্রতিক কার্যকলাপ</h2>
+    <table><thead><tr><th>সময় (UTC)</th><th>ভিজিটর</th><th>মেসেজ</th></tr></thead><tbody id="logbody"></tbody></table>
+  </div>
+</div>
+
+<script>
+  async function api(path, body){
+    const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)} : {};
+    const r = await fetch(path, opt);
+    return {status: r.status, data: await r.json().catch(()=>({}))};
+  }
+  async function doLogin(){
+    const {status} = await api('/admin/login', {password: document.getElementById('pw').value});
+    if (status === 200) { showPanel(); }
+    else document.getElementById('loginmsg').textContent = '❌ পাসওয়ার্ড মেলেনি';
+  }
+  async function doLogout(){ await api('/admin/logout', {}); location.reload(); }
+  async function showPanel(){
+    const {status, data} = await api('/admin/api/stats');
+    if (status !== 200) { document.getElementById('login').style.display = 'block'; return; }
+    document.getElementById('login').style.display = 'none';
+    document.getElementById('panel').style.display = 'block';
+    document.getElementById('st_msg').textContent = data.today.messages;
+    document.getElementById('st_vis').textContent = data.today.visitors;
+    document.getElementById('st_cost').textContent = '$' + data.today.cost.toFixed(3);
+    document.getElementById('st_total').textContent = data.total_messages;
+    document.getElementById('st_state').textContent = data.settings.app_on ? '✅ অ্যাপ এখন চালু' : '⏸️ অ্যাপ এখন বন্ধ';
+    const s = data.settings;
+    document.getElementById('s_on').checked = s.app_on;
+    document.getElementById('s_name').value = s.ai_name;
+    document.getElementById('s_pers').value = s.personality;
+    document.getElementById('s_model').value = s.model;
+    document.getElementById('s_provider').value = s.provider || 'auto';
+    document.getElementById('s_groq_model').value = s.groq_model || 'openai/gpt-oss-120b';
+    document.getElementById('s_search').checked = s.tool_search;
+    document.getElementById('s_url').checked = s.tool_url;
+    document.getElementById('s_code').checked = s.tool_code;
+    document.getElementById('s_pv').value = s.per_visitor_daily;
+    document.getElementById('s_cap').value = s.global_daily_cap;
+    document.getElementById('s_budget').value = s.daily_budget_usd;
+    document.getElementById('blocklist').textContent =
+      'ভিজিটর: ' + (data.blocks.visitors.join(', ') || 'নেই') + ' | IP: ' + (data.blocks.ips.join(', ') || 'নেই');
+    document.getElementById('logbody').innerHTML = data.log.slice().reverse().map(l =>
+      '<tr><td>' + l.t + '</td><td>' + l.vid.slice(0,8) + '<br>' + l.ip + '</td><td>' + l.text.replace(/</g,'&lt;') + '</td></tr>').join('');
+  }
+  async function saveSettings(){
+    const body = {
+      app_on: document.getElementById('s_on').checked,
+      ai_name: document.getElementById('s_name').value,
+      personality: document.getElementById('s_pers').value,
+      model: document.getElementById('s_model').value,
+      provider: document.getElementById('s_provider').value,
+      groq_model: document.getElementById('s_groq_model').value,
+      tool_search: document.getElementById('s_search').checked,
+      tool_url: document.getElementById('s_url').checked,
+      tool_code: document.getElementById('s_code').checked,
+      per_visitor_daily: parseInt(document.getElementById('s_pv').value) || 20,
+      global_daily_cap: parseInt(document.getElementById('s_cap').value) || 500,
+      daily_budget_usd: parseFloat(document.getElementById('s_budget').value) || 0
+    };
+    const {status} = await api('/admin/api/settings', body);
+    document.getElementById('savemsg').textContent = status === 200 ? '✅ সেভ হয়েছে' : '❌ হয়নি';
+    if (status === 200) showPanel();
+  }
+  async function doBlock(){
+    await api('/admin/api/block', {visitor: document.getElementById('b_vid').value.trim(), ip: document.getElementById('b_ip').value.trim()});
+    showPanel();
+  }
+  async function doUnblock(){
+    await api('/admin/api/unblock', {visitor: document.getElementById('b_vid').value.trim(), ip: document.getElementById('b_ip').value.trim()});
+    showPanel();
+  }
+  showPanel();
+</script>
+</body>
+</html>"""
+
+
+# ================= HTTP হ্যান্ডলার =================
+def admin_token():
+    raw = f"{ADMIN_PASSWORD}::bondhu::{_data['salt']}".encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    # ---------- হেল্পার ----------
+    def send_json(self, obj, status=200, cookie=None):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_html(self, html, cookie=None):
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length > MAX_BODY:
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return None
+
+    def cookies(self):
+        c = SimpleCookie(self.headers.get("Cookie", ""))
+        return {k: v.value for k, v in c.items()}
+
+    def client_ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[0].strip() if fwd else self.client_address[0]
+
+    def is_admin(self):
+        return bool(ADMIN_PASSWORD) and hmac.compare_digest(
+            self.cookies().get("admin_session", ""), admin_token())
+
+    def visitor_id(self):
+        vid = self.cookies().get("bid", "")
+        if vid and len(vid) <= 40:
+            return vid, None
+        vid = uuid.uuid4().hex[:16]
+        return vid, f"bid={vid}; Path=/; Max-Age=31536000; SameSite=Lax"
+
+    # ---------- GET ----------
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/":
+            with _lock:
+                name = _data["settings"]["ai_name"]
+            self.send_html(CHAT_PAGE.replace("__NAME__", name))
+        elif path == "/admin":
+            self.send_html(ADMIN_PAGE)
+        elif path == "/api/config":
+            with _lock:
+                s = _data["settings"]
+            self.send_json({"ai_name": s["ai_name"], "app_on": s["app_on"]})
+        elif path == "/admin/api/stats":
+            if not self.is_admin():
+                return self.send_json({"error": "unauthorized"}, 401)
+            with _lock:
+                d = day_stats()
+                total = sum(v["messages"] for v in _data["days"].values())
+                out = {
+                    "today": {"messages": d["messages"], "visitors": len(d["visitors"]),
+                              "cost": round(d["cost"], 4)},
+                    "total_messages": total,
+                    "settings": dict(_data["settings"]),
+                    "blocks": _data["blocks"],
+                    "log": _data["log"][-50:],
+                }
+            self.send_json(out)
+        elif path == "/healthz":
+            self.send_json({"ok": True})
+        else:
+            self.send_json({"error": "not found"}, 404)
+
+    # ---------- POST ----------
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/api/chat":
+            return self.handle_chat()
+        if path == "/admin/login":
+            body = self.read_json() or {}
+            if ADMIN_PASSWORD and hmac.compare_digest(str(body.get("password", "")), ADMIN_PASSWORD):
+                return self.send_json({"ok": True}, cookie=f"admin_session={admin_token()}; Path=/; HttpOnly; Max-Age=2592000; SameSite=Lax")
+            return self.send_json({"error": "wrong password"}, 401)
+        if path == "/admin/logout":
+            return self.send_json({"ok": True}, cookie="admin_session=; Path=/; Max-Age=0")
+        if path == "/admin/api/settings":
+            if not self.is_admin():
+                return self.send_json({"error": "unauthorized"}, 401)
+            body = self.read_json() or {}
+            with _lock:
+                s = _data["settings"]
+                for k in ("app_on", "tool_search", "tool_url", "tool_code"):
+                    if k in body:
+                        s[k] = bool(body[k])
+                for k in ("ai_name", "personality", "model", "groq_model"):
+                    if k in body and str(body[k]).strip():
+                        s[k] = str(body[k])[:2000]
+                if body.get("provider") in ("auto", "groq", "gemini"):
+                    s["provider"] = body["provider"]
+                for k in ("per_visitor_daily", "global_daily_cap"):
+                    if k in body:
+                        s[k] = max(1, min(100000, int(body[k])))
+                if "daily_budget_usd" in body:
+                    s["daily_budget_usd"] = max(0.0, float(body["daily_budget_usd"]))
+                save_data()
+            return self.send_json({"ok": True})
+        if path in ("/admin/api/block", "/admin/api/unblock"):
+            if not self.is_admin():
+                return self.send_json({"error": "unauthorized"}, 401)
+            body = self.read_json() or {}
+            with _lock:
+                b = _data["blocks"]
+                for key, field in (("visitor", "visitors"), ("ip", "ips")):
+                    val = str(body.get(key, "")).strip()
+                    if not val:
+                        continue
+                    if path.endswith("block") and val not in b[field]:
+                        b[field].append(val)
+                    if path.endswith("unblock") and val in b[field]:
+                        b[field].remove(val)
+                save_data()
+            return self.send_json({"ok": True})
+        return self.send_json({"error": "not found"}, 404)
+
+    # ---------- চ্যাট ----------
+    def handle_chat(self):
+        if not API_KEY and not GROQ_API_KEY:
+            return self.send_json({"error": "সার্ভারে API key সেট করা হয়নি। মালিককে জানাও।"}, 503)
+        body = self.read_json()
+        if body is None:
+            return self.send_json({"error": "রিকোয়েস্টটা বড় বা ভুল হয়েছে।"}, 400)
+        parts_in = body.get("parts") or []
+        history_in = body.get("history") or []
+        vid, new_cookie = self.visitor_id()
+        ip = self.client_ip()
+
+        with _lock:
+            s = _data["settings"]
+            if not s["app_on"]:
+                return self.send_json({"error": "অ্যাপটা এখন বন্ধ আছে। পরে আবার এসো।"}, 403)
+            if vid in _data["blocks"]["visitors"] or ip in _data["blocks"]["ips"]:
+                return self.send_json({"error": "তোমার জন্য এই সেবা বন্ধ করা হয়েছে।"}, 403)
+            d = day_stats()
+            if d["visitors"].get(vid, 0) >= s["per_visitor_daily"]:
+                return self.send_json(
+                    {"error": f"আজকের তোমার লিমিট শেষ ({s['per_visitor_daily']}টা মেসেজ)। কাল আবার এসো!"}, 429)
+            if d["messages"] >= s["global_daily_cap"]:
+                return self.send_json({"error": "আজকের সবার লিমিট শেষ। কাল আবার এসো!"}, 429)
+            if s["daily_budget_usd"] > 0 and d["cost"] >= s["daily_budget_usd"]:
+                return self.send_json({"error": "আজকের বাজেট শেষ। কাল আবার এসো!"}, 429)
+
+        # ইতিহাস পরিষ্কার করে নেওয়া (শুধু text রাখা)
+        contents = []
+        for h in history_in[-40:]:
+            if not isinstance(h, dict) or h.get("role") not in ("user", "model"):
+                continue
+            texts = [p.get("text", "") for p in h.get("parts", []) if isinstance(p, dict) and p.get("text")]
+            if texts:
+                contents.append({"role": h["role"], "parts": [{"text": "\n".join(texts)[:8000]}]})
+        new_parts = []
+        user_text = ""
+        for p in parts_in:
+            if not isinstance(p, dict):
+                continue
+            if p.get("text"):
+                user_text = str(p["text"])[:8000]
+                new_parts.append({"text": user_text})
+            elif p.get("inline_data"):
+                d_ = p["inline_data"]
+                if d_.get("mime_type") and d_.get("data") and len(d_["data"]) < 20_000_000:
+                    new_parts.append({"inline_data": {"mime_type": d_["mime_type"], "data": d_["data"]}})
+        if not new_parts:
+            return self.send_json({"error": "খালি মেসেজ পাঠানো যাবে না।"}, 400)
+        contents.append({"role": "user", "parts": new_parts})
+
+        reply, usage, prov = call_ai(contents)
+        if reply is None:
+            if usage == "QUOTA":
+                return self.send_json(
+                    {"error": "সার্ভারের ফ্রি/দৈনিক কোটা শেষ হয়ে গেছে। কিছুক্ষণ পর বা কাল আবার চেষ্টা করো।"}, 429)
+            return self.send_json({"error": "AI-এর উত্তর আনতে সমস্যা হয়েছে। আবার চেষ্টা করো।"}, 502)
+
+        with _lock:
+            d = day_stats()
+            d["messages"] += 1
+            d["visitors"][vid] = d["visitors"].get(vid, 0) + 1
+            cost = 0.0 if prov == "groq" else est_cost(usage if isinstance(usage, dict) else {})
+            d["cost"] = round(d["cost"] + cost, 6)
+            _data["log"].append({
+                "t": time.strftime("%H:%M", time.gmtime()),
+                "vid": vid, "ip": ip,
+                "text": (user_text or "📎 ফাইল")[:120],
+            })
+            _data["log"] = _data["log"][-200:]
+            save_data()
+        return self.send_json({"reply": reply}, cookie=new_cookie)
+
+
+if __name__ == "__main__":
+    load_data()
+    if not API_KEY and not GROQ_API_KEY:
+        print("⚠️ সতর্কতা: GEMINI_API_KEY বা GROQ_API_KEY — কোনোটাই সেট করা হয়নি, চ্যাট কাজ করবে না!")
+    if GROQ_API_KEY:
+        print("✅ Groq key পাওয়া গেছে — প্রোভাইডার Auto থাকলে Groq চলবে।")
+    if not ADMIN_PASSWORD:
+        print("⚠️ সতর্কতা: ADMIN_PASSWORD সেট করা হয়নি — অ্যাডমিন প্যানেল বন্ধ থাকবে!")
+    print(f"🤖 Bondhu পাবলিক সার্ভার চালু: http://localhost:{PORT}/  |  অ্যাডমিন: /admin")
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
