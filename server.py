@@ -228,7 +228,8 @@ def _groq_once(model, messages):
     req = urllib.request.Request(
         "https://api.groq.com/openai/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_API_KEY}"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_API_KEY}",
+                 "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"},
         method="POST",
     )
     try:
@@ -822,7 +823,8 @@ class Handler(BaseHTTPRequestHandler):
             if usage == "QUOTA":
                 return self.send_json(
                     {"error": "সার্ভারের ফ্রি/দৈনিক কোটা শেষ হয়ে গেছে। কিছুক্ষণ পর বা কাল আবার চেষ্টা করো।"}, 429)
-            return self.send_json({"error": "AI-এর উত্তর আনতে সমস্যা হয়েছে। আবার চেষ্টা করো।"}, 502)
+            return self.send_json({"error": "AI-এর উত্তর আনতে সমস্যা হয়েছে। আবার চেষ্টা করো.",
+                                   "detail": str(usage)[:400]}, 502)
 
         with _lock:
             d = day_stats()
