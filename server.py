@@ -15,6 +15,7 @@ Gemini API key থাকে শুধু সার্ভারের সিক�
 ডেটা (সেটিংস, হিসাব, লগ) থাকে data.json ফাইলে, একই ফোল্ডারে।
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -168,7 +169,55 @@ def est_cost(usage):
 
 
 # ================= Groq কল (ফ্রি বিকল্প ব্রেইন) =================
-GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+GROQ_VISION_MODELS = [
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "qwen/qwen3.8-27b",
+]
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+
+
+def transcribe_groq(mime_type, b64data):
+    """Groq Whisper দিয়ে অডিও/ভিডিওর শব্দ লেখায় বদলায়; ব্যর্থ হলে None।"""
+    if not GROQ_API_KEY or not b64data:
+        return None
+    exts = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a",
+            "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav",
+            "audio/x-wav": "wav", "audio/flac": "flac", "video/mp4": "mp4",
+            "video/webm": "webm", "video/mpeg": "mpeg"}
+    ext = exts.get(str(mime_type).split(";")[0].strip(), "webm")
+    try:
+        raw = base64.b64decode(b64data)
+    except Exception:
+        return None
+    if not raw or len(raw) > 24 * 1024 * 1024:
+        return None
+    boundary = "----bondhu" + uuid.uuid4().hex
+    crlf = b"\r\n"
+    body = b""
+    body += f"--{boundary}".encode() + crlf
+    body += f'Content-Disposition: form-data; name="file"; filename="clip.{ext}"'.encode() + crlf
+    body += f"Content-Type: {mime_type}".encode() + crlf + crlf + raw + crlf
+    for name, val in (("model", GROQ_WHISPER_MODEL), ("response_format", "json")):
+        body += f"--{boundary}".encode() + crlf
+        body += f'Content-Disposition: form-data; name="{name}"'.encode() + crlf + crlf
+        body += val.encode() + crlf
+    body += f"--{boundary}--".encode() + crlf
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "Authorization": f"Bearer {GROQ_API_KEY}",
+                 "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = (data.get("text") or "").strip()
+        return text or None
+    except Exception:
+        return None
 
 
 def effective_provider():
@@ -195,8 +244,16 @@ def call_groq(contents):
                 texts.append(p["text"])
             elif p.get("inline_data"):
                 d_ = p["inline_data"]
-                if str(d_.get("mime_type", "")).startswith("image/"):
+                mime = str(d_.get("mime_type", ""))
+                if mime.startswith("image/"):
                     images.append(d_)
+                elif mime.startswith("audio/") or mime.startswith("video/"):
+                    tr = transcribe_groq(mime, d_.get("data", ""))
+                    if tr:
+                        label = "ভিডিওর শব্দে" if mime.startswith("video/") else "ভয়েস মেসেজে"
+                        texts.append(f"({label} ব্যবহারকারী বলেছে: {tr})")
+                    else:
+                        texts.append("(একটি অডিও ফাইল সংযুক্ত ছিল, কিন্তু সেটি শোনা যাচ্ছে না।)")
                 else:
                     texts.append("(একটি ফাইল সংযুক্ত ছিল, কিন্তু এই মডেলে ফাইলটি খোলা যাচ্ছে না — শুধু ছবি পাঠানো যাবে।)")
         if images:
@@ -210,8 +267,14 @@ def call_groq(contents):
             messages.append({"role": role, "content": content})
         elif texts:
             messages.append({"role": role, "content": "\n".join(texts)})
-    model = GROQ_VISION_MODEL if has_image else s.get("groq_model", "openai/gpt-oss-120b")
-    result = _groq_once(model, messages)
+    if has_image:
+        result = (None, "vision unavailable")
+        for vm in GROQ_VISION_MODELS:
+            result = _groq_once(vm, messages)
+            if result[0] is not None:
+                break
+    else:
+        result = _groq_once(s.get("groq_model", "openai/gpt-oss-120b"), messages)
     if result[0] is None and has_image:
         # ছবির মডেল ব্যর্থ হলে ছবি ছাড়াই মূল মডেলে আবার চেষ্টা
         plain = []
@@ -522,7 +585,7 @@ ADMIN_PAGE = r"""<!DOCTYPE html>
       <option value="llama-3.3-70b-versatile">Llama 3.3 70B</option>
       <option value="llama-3.1-8b-instant">Llama 3.1 8B</option>
     </select>
-    <p class="small">Groq চললে ছবি পাঠালে নিজে নিজেই Llama 4 Scout মডেল চলবে। সার্চ/লিংক/কোড টুল শুধু Gemini-তে কাজ করে।</p>
+    <p class="small">Groq চললে ভয়েস মেসেজ Whisper দিয়ে লেখায় বদলে শোনা হয়, আর ছবির জন্য vision মডেলগুলো একে একে চেষ্টা করা হয়। সার্চ/লিংক/কোড টুল শুধু Gemini-তে কাজ করে।</p>
     <div class="chk"><input type="checkbox" id="s_search"><label style="margin:0">🌐 ইন্টারনেট সার্চ</label></div>
     <div class="chk"><input type="checkbox" id="s_url"><label style="margin:0">🔗 লিংক পড়া</label></div>
     <div class="chk"><input type="checkbox" id="s_code"><label style="margin:0">🧮 কোড চালানো</label></div>
