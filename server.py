@@ -18,13 +18,17 @@ Gemini API key থাকে শুধু সার্ভারের সিক�
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
+import zlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -230,6 +234,95 @@ def transcribe_groq(mime_type, b64data, language=None):
         return None
 
 
+def _b64_bytes(b64):
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        return b""
+
+
+def extract_text_file(b64):
+    raw = _b64_bytes(b64)
+    if not raw:
+        return None
+    s = raw.decode("utf-8", "ignore").strip()
+    return s or None
+
+
+def _pdf_unescape(s):
+    s = s[1:-1] if s.startswith(b"(") and s.endswith(b")") else s
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        c = s[i:i + 1]
+        if c == b"\\" and i + 1 < len(s):
+            n = s[i + 1:i + 2]
+            if n in b"nrtbf":
+                out += {b"n": b"\n", b"r": b"", b"t": b" ", b"b": b"", b"f": b""}[n]
+                i += 2
+            elif n in b"()\\":
+                out += n
+                i += 2
+            elif n.isdigit():
+                j = i + 1
+                while j < len(s) and j < i + 4 and s[j:j + 1].isdigit():
+                    j += 1
+                try:
+                    out.append(int(s[i + 1:j], 8) & 0xFF)
+                except Exception:
+                    pass
+                i = j
+            else:
+                out += n
+                i += 2
+        else:
+            out += c
+            i += 1
+    return bytes(out)
+
+
+def extract_pdf_text(b64):
+    """সাধারণ PDF থেকে লেখা বের করার ছোট্ট stdlib এক্সট্র্যাক্টর; ব্যর্থ হলে None।"""
+    raw = _b64_bytes(b64)
+    if not raw or not raw.startswith(b"%PDF"):
+        return None
+    chunks = []
+    for m in re.finditer(rb"stream\r?\n(.*?)endstream", raw, re.S):
+        data = m.group(1)
+        try:
+            data = zlib.decompress(data)
+        except Exception:
+            pass
+        for t in re.findall(rb"\((?:\\.|[^\\()])*\)\s*Tj", data):
+            chunks.append(_pdf_unescape(t[:-2].strip()))
+        for arr in re.findall(rb"\[(.*?)\]\s*TJ", data, re.S):
+            parts = re.findall(rb"\((?:\\.|[^\\()])*\)", arr)
+            if parts:
+                chunks.append(b"".join(_pdf_unescape(p) for p in parts))
+        chunks.append(b" ")
+    if not chunks:
+        return None
+    s = b" ".join(chunks).decode("utf-8", "ignore")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or None
+
+
+def extract_docx_text(b64):
+    raw = _b64_bytes(b64)
+    if not raw:
+        return None
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+        xml = zf.read("word/document.xml").decode("utf-8", "ignore")
+    except Exception:
+        return None
+    xml = xml.replace("</w:p>", "\n")
+    s = re.sub(r"<[^>]+>", "", xml)
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n", s).strip()
+    return s or None
+
+
 def effective_provider():
     p = _data["settings"].get("provider", "auto")
     if p == "groq" and GROQ_API_KEY:
@@ -264,8 +357,26 @@ def call_groq(contents):
                         texts.append(f"({label} ব্যবহারকারী বলেছে: {tr})")
                     else:
                         texts.append("(একটি অডিও ফাইল সংযুক্ত ছিল, কিন্তু সেটি শোনা যাচ্ছে না।)")
+                elif mime == "application/pdf":
+                    t = extract_pdf_text(d_.get("data", ""))
+                    if t:
+                        texts.append(f"(PDF ফাইলের লেখা:\n{t[:12000]})")
+                    else:
+                        texts.append("(একটি PDF ফাইল সংযুক্ত ছিল, কিন্তু এর লেখা বের করা যাচ্ছে না।)")
+                elif mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+                    t = extract_docx_text(d_.get("data", ""))
+                    if t:
+                        texts.append(f"(Word ফাইলের লেখা:\n{t[:12000]})")
+                    else:
+                        texts.append("(একটি Word ফাইল সংযুক্ত ছিল, কিন্তু এর লেখা বের করা যাচ্ছে না।)")
+                elif mime.startswith("text/") or mime in ("application/json", "application/xml"):
+                    t = extract_text_file(d_.get("data", ""))
+                    if t:
+                        texts.append(f"(ফাইলের লেখা:\n{t[:12000]})")
+                    else:
+                        texts.append("(একটি ফাইল সংযুক্ত ছিল, কিন্তু সেটি পড়া যাচ্ছে না।)")
                 else:
-                    texts.append("(একটি ফাইল সংযুক্ত ছিল, কিন্তু এই মডেলে ফাইলটি খোলা যাচ্ছে না — শুধু ছবি পাঠানো যাবে।)")
+                    texts.append("(একটি ফাইল সংযুক্ত ছিল, কিন্তু এই ধরনের ফাইল পড়া যাচ্ছে না।)")
         if images:
             has_image = True
             content = []
@@ -377,7 +488,7 @@ CHAT_PAGE = r"""<!DOCTYPE html>
 <form onsubmit="doSend(event)">
   <button type="button" class="iconbtn" onclick="document.getElementById('file').click()" title="ফাইল পাঠাও">📎</button>
   <button type="button" class="iconbtn" id="micbtn" onclick="toggleMic()" title="ভয়েসে বলো">🎤</button>
-  <input type="file" id="file" hidden accept="image/*,audio/*,video/*,application/pdf" onchange="onFile(this)">
+  <input type="file" id="file" hidden accept="image/*,audio/*,video/*,application/pdf,text/plain,.md,.csv,.json,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onchange="onFile(this)">
   <input type="text" id="text" placeholder="কিছু লিখো..." autocomplete="off">
   <button id="send">পাঠাও</button>
 </form>
