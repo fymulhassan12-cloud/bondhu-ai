@@ -4,6 +4,7 @@ Bondhu — পাবলিক AI চ্যাট সার্ভার
 ================================
 সবার জন্য উন্মুক্ত চ্যাট ওয়েবসাইট + শুধু মালিকের জন্য অ্যাডমিন প্যানেল।
 Gemini API key থাকে শুধু সার্ভারের সিক্রেটে (env: GEMINI_API_KEY) — পেজে কখনো যায় না।
+ঐচ্ছিক: GROQ_API_KEY দিলে ফ্রি Groq (Llama) ব্রেইনও ব্যবহার করা যায় — অ্যাডমিন প্যানেলে প্রোভাইডার বাছা যায়।
 
 চালানো:
     GEMINI_API_KEY=তোমার_key ADMIN_PASSWORD=তোমার_পাসওয়ার্ড python server.py
@@ -28,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ================= কনফিগ (env থেকে) =================
 API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 PORT = int(os.environ.get("PORT", "8000"))
 DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.json")
@@ -48,6 +50,8 @@ DEFAULT_DATA = {
             "উত্তর সংক্ষিপ্ত আর পরিষ্কার রাখবে, প্রয়োজনে বিস্তারিত বলবে।"
         ),
         "model": "gemini-3.5-flash-lite",
+        "provider": "auto",
+        "groq_model": "llama-3.3-70b-versatile",
         "tool_search": True,
         "tool_url": True,
         "tool_code": False,
@@ -159,6 +163,84 @@ def est_cost(usage):
     pin = usage.get("promptTokenCount", 0)
     pout = usage.get("candidatesTokenCount", 0)
     return pin * PRICE_IN / 1e6 + pout * PRICE_OUT / 1e6
+
+
+# ================= Groq কল (ফ্রি বিকল্প ব্রেইন) =================
+GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+
+
+def effective_provider():
+    p = _data["settings"].get("provider", "auto")
+    if p == "groq" and GROQ_API_KEY:
+        return "groq"
+    if p == "gemini" and API_KEY:
+        return "gemini"
+    if GROQ_API_KEY:
+        return "groq"
+    return "gemini"
+
+
+def call_groq(contents):
+    """Groq (Llama) কল — (reply, usage) ফেরত দেয়; ব্যর্থ হলে (None, error)। খরচ ০ (ফ্রি টায়ার)।"""
+    s = _data["settings"]
+    messages = [{"role": "system", "content": f"তোমার নাম {s['ai_name']}। {s['personality']}"}]
+    has_image = False
+    for c in contents:
+        role = "assistant" if c.get("role") == "model" else "user"
+        texts, images = [], []
+        for p in c.get("parts", []):
+            if p.get("text"):
+                texts.append(p["text"])
+            elif p.get("inline_data"):
+                d_ = p["inline_data"]
+                if str(d_.get("mime_type", "")).startswith("image/"):
+                    images.append(d_)
+                else:
+                    texts.append("(একটি ফাইল সংযুক্ত ছিল, কিন্তু এই মডেলে ফাইলটি খোলা যাচ্ছে না — শুধু ছবি পাঠানো যাবে।)")
+        if images:
+            has_image = True
+            content = []
+            if texts:
+                content.append({"type": "text", "text": "\n".join(texts)})
+            for d_ in images:
+                content.append({"type": "image_url", "image_url": {
+                    "url": f"data:{d_['mime_type']};base64,{d_['data']}"}})
+            messages.append({"role": role, "content": content})
+        elif texts:
+            messages.append({"role": role, "content": "\n".join(texts)})
+    model = GROQ_VISION_MODEL if has_image else s.get("groq_model", "llama-3.3-70b-versatile")
+    body = {"model": model, "messages": messages, "max_tokens": 4096, "temperature": 0.7}
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_API_KEY}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["choices"][0]["message"]["content"]
+        u = data.get("usage", {})
+        usage = {"promptTokenCount": u.get("prompt_tokens", 0),
+                 "candidatesTokenCount": u.get("completion_tokens", 0)}
+        return text, usage
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")
+        if e.code == 429:
+            return None, "QUOTA"
+        return None, detail[:400]
+    except Exception as e:
+        return None, f"সংযোগে সমস্যা: {e}"
+
+
+def call_ai(contents):
+    """(reply, usage, provider) — সক্রিয় প্রোভাইডার অনুযায়ী কল করে।"""
+    prov = effective_provider()
+    if prov == "groq":
+        reply, usage = call_groq(contents)
+        return reply, usage, prov
+    reply, usage = call_gemini(contents)
+    return reply, usage, prov
 
 
 # ================= পেজসমূহ =================
@@ -406,6 +488,19 @@ ADMIN_PAGE = r"""<!DOCTYPE html>
       <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite</option>
       <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
     </select>
+    <label>AI প্রোভাইডার</label>
+    <select id="s_provider">
+      <option value="auto">Auto — Groq key থাকলে Groq, না হলে Gemini</option>
+      <option value="groq">Groq (ফ্রি, Llama)</option>
+      <option value="gemini">Gemini (Google)</option>
+    </select>
+    <label>Groq মডেল</label>
+    <select id="s_groq_model">
+      <option value="llama-3.3-70b-versatile">Llama 3.3 70B (সেরা)</option>
+      <option value="llama-3.1-8b-instant">Llama 3.1 8B (দ্রুত)</option>
+      <option value="meta-llama/llama-4-scout-17b-16e-instruct">Llama 4 Scout (ছবি বোঝে)</option>
+    </select>
+    <p class="small">Groq চললে ছবি পাঠালে নিজে নিজেই Llama 4 Scout মডেল চলবে। সার্চ/লিংক/কোড টুল শুধু Gemini-তে কাজ করে।</p>
     <div class="chk"><input type="checkbox" id="s_search"><label style="margin:0">🌐 ইন্টারনেট সার্চ</label></div>
     <div class="chk"><input type="checkbox" id="s_url"><label style="margin:0">🔗 লিংক পড়া</label></div>
     <div class="chk"><input type="checkbox" id="s_code"><label style="margin:0">🧮 কোড চালানো</label></div>
@@ -463,6 +558,8 @@ ADMIN_PAGE = r"""<!DOCTYPE html>
     document.getElementById('s_name').value = s.ai_name;
     document.getElementById('s_pers').value = s.personality;
     document.getElementById('s_model').value = s.model;
+    document.getElementById('s_provider').value = s.provider || 'auto';
+    document.getElementById('s_groq_model').value = s.groq_model || 'llama-3.3-70b-versatile';
     document.getElementById('s_search').checked = s.tool_search;
     document.getElementById('s_url').checked = s.tool_url;
     document.getElementById('s_code').checked = s.tool_code;
@@ -480,6 +577,8 @@ ADMIN_PAGE = r"""<!DOCTYPE html>
       ai_name: document.getElementById('s_name').value,
       personality: document.getElementById('s_pers').value,
       model: document.getElementById('s_model').value,
+      provider: document.getElementById('s_provider').value,
+      groq_model: document.getElementById('s_groq_model').value,
       tool_search: document.getElementById('s_search').checked,
       tool_url: document.getElementById('s_url').checked,
       tool_code: document.getElementById('s_code').checked,
@@ -621,9 +720,11 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ("app_on", "tool_search", "tool_url", "tool_code"):
                     if k in body:
                         s[k] = bool(body[k])
-                for k in ("ai_name", "personality", "model"):
+                for k in ("ai_name", "personality", "model", "groq_model"):
                     if k in body and str(body[k]).strip():
                         s[k] = str(body[k])[:2000]
+                if body.get("provider") in ("auto", "groq", "gemini"):
+                    s["provider"] = body["provider"]
                 for k in ("per_visitor_daily", "global_daily_cap"):
                     if k in body:
                         s[k] = max(1, min(100000, int(body[k])))
@@ -651,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- চ্যাট ----------
     def handle_chat(self):
-        if not API_KEY:
+        if not API_KEY and not GROQ_API_KEY:
             return self.send_json({"error": "সার্ভারে API key সেট করা হয়নি। মালিককে জানাও।"}, 503)
         body = self.read_json()
         if body is None:
@@ -700,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "খালি মেসেজ পাঠানো যাবে না।"}, 400)
         contents.append({"role": "user", "parts": new_parts})
 
-        reply, usage = call_gemini(contents)
+        reply, usage, prov = call_ai(contents)
         if reply is None:
             if usage == "QUOTA":
                 return self.send_json(
@@ -711,7 +812,7 @@ class Handler(BaseHTTPRequestHandler):
             d = day_stats()
             d["messages"] += 1
             d["visitors"][vid] = d["visitors"].get(vid, 0) + 1
-            cost = est_cost(usage if isinstance(usage, dict) else {})
+            cost = 0.0 if prov == "groq" else est_cost(usage if isinstance(usage, dict) else {})
             d["cost"] = round(d["cost"] + cost, 6)
             _data["log"].append({
                 "t": time.strftime("%H:%M", time.gmtime()),
@@ -725,8 +826,10 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     load_data()
-    if not API_KEY:
-        print("⚠️ সতর্কতা: GEMINI_API_KEY সেট করা হয়নি — চ্যাট কাজ করবে না!")
+    if not API_KEY and not GROQ_API_KEY:
+        print("⚠️ সতর্কতা: GEMINI_API_KEY বা GROQ_API_KEY — কোনোটাই সেট করা হয়নি, চ্যাট কাজ করবে না!")
+    if GROQ_API_KEY:
+        print("✅ Groq key পাওয়া গেছে — প্রোভাইডার Auto থাকলে Groq চলবে।")
     if not ADMIN_PASSWORD:
         print("⚠️ সতর্কতা: ADMIN_PASSWORD সেট করা হয়নি — অ্যাডমিন প্যানেল বন্ধ থাকবে!")
     print(f"🤖 Bondhu পাবলিক সার্ভার চালু: http://localhost:{PORT}/  |  অ্যাডমিন: /admin")
