@@ -177,8 +177,9 @@ GROQ_VISION_MODELS = [
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
 
 
-def transcribe_groq(mime_type, b64data):
-    """Groq Whisper দিয়ে অডিও/ভিডিওর শব্দ লেখায় বদলায়; ব্যর্থ হলে None।"""
+def transcribe_groq(mime_type, b64data, language=None):
+    """Groq Whisper দিয়ে অডিও/ভিডিওর শব্দ লেখায় বদলায়; ব্যর্থ হলে None।
+    ভাষা অটো-ডিটেক্টে বাংলা না এলে bn দিয়ে আবার চেষ্টা করে।"""
     if not GROQ_API_KEY or not b64data:
         return None
     exts = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a",
@@ -198,7 +199,10 @@ def transcribe_groq(mime_type, b64data):
     body += f"--{boundary}".encode() + crlf
     body += f'Content-Disposition: form-data; name="file"; filename="clip.{ext}"'.encode() + crlf
     body += f"Content-Type: {mime_type}".encode() + crlf + crlf + raw + crlf
-    for name, val in (("model", GROQ_WHISPER_MODEL), ("response_format", "json")):
+    fields = [("model", GROQ_WHISPER_MODEL), ("response_format", "json")]
+    if language:
+        fields.append(("language", language))
+    for name, val in fields:
         body += f"--{boundary}".encode() + crlf
         body += f'Content-Disposition: form-data; name="{name}"'.encode() + crlf + crlf
         body += val.encode() + crlf
@@ -215,7 +219,13 @@ def transcribe_groq(mime_type, b64data):
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         text = (data.get("text") or "").strip()
-        return text or None
+        if not text:
+            return None
+        if language is None and not any("\u0980" <= ch <= "\u09ff" for ch in text):
+            alt = transcribe_groq(mime_type, b64data, "bn")
+            if alt and any("\u0980" <= ch <= "\u09ff" for ch in alt):
+                return alt
+        return text
     except Exception:
         return None
 
