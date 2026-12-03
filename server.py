@@ -281,30 +281,159 @@ def _pdf_unescape(s):
     return bytes(out)
 
 
+def _parse_cmap(data):
+    """ToUnicode CMap থেকে কোড→ইউনিকোড ম্যাপ আর কোডের বাইট-প্রস্থ বের করে।"""
+    mp = {}
+    width = 2
+    txt = data.decode("latin-1", "ignore")
+    m = re.search(r"begincodespacerange(.*?)endcodespacerange", txt, re.S)
+    if m:
+        rng = re.findall(r"<([0-9A-Fa-f]+)>", m.group(1))
+        if rng:
+            width = max(1, len(rng[0]) // 2)
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", txt, re.S):
+        for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            try:
+                u = bytes.fromhex(dst).decode("utf-16-be", "ignore")
+                if u:
+                    mp[int(src, 16)] = u
+            except Exception:
+                pass
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", txt, re.S):
+        for lo_s, hi_s, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            try:
+                lo, hi = int(lo_s, 16), int(hi_s, 16)
+                base = bytes.fromhex(dst).decode("utf-16-be", "ignore")
+                if len(base) == 1:
+                    for c in range(lo, hi + 1):
+                        mp[c] = chr(ord(base) + (c - lo))
+            except Exception:
+                pass
+        for lo_s, hi_s, arr in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[(.*?)\]", block, re.S):
+            try:
+                lo = int(lo_s, 16)
+                for i, d in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", arr)):
+                    u = bytes.fromhex(d).decode("utf-16-be", "ignore")
+                    if u:
+                        mp[lo + i] = u
+            except Exception:
+                pass
+    return mp, width
+
+
 def extract_pdf_text(b64):
-    """সাধারণ PDF থেকে লেখা বের করার ছোট্ট stdlib এক্সট্র্যাক্টর; ব্যর্থ হলে None।"""
+    """PDF থেকে লেখা বের করে — hex-কোডেড লেখা, ফন্টভিত্তিক ToUnicode ম্যাপ
+    আর ActualText মার্কআপসহ। ব্যর্থ হলে None।"""
     raw = _b64_bytes(b64)
     if not raw or not raw.startswith(b"%PDF"):
         return None
-    chunks = []
-    for m in re.finditer(rb"stream\r?\n(.*?)endstream", raw, re.S):
-        data = m.group(1)
+    obj_stream = {}
+    for m in re.finditer(rb"(\d+)\s+0\s+obj(.*?)stream\r?\n(.*?)endstream", raw, re.S):
+        data = m.group(3)
         try:
             data = zlib.decompress(data)
         except Exception:
             pass
-        for t in re.findall(rb"\((?:\\.|[^\\()])*\)\s*Tj", data):
-            chunks.append(_pdf_unescape(t[:-2].strip()))
-        for arr in re.findall(rb"\[(.*?)\]\s*TJ", data, re.S):
-            parts = re.findall(rb"\((?:\\.|[^\\()])*\)", arr)
-            if parts:
-                chunks.append(b"".join(_pdf_unescape(p) for p in parts))
-        chunks.append(b" ")
-    if not chunks:
-        return None
-    s = b" ".join(chunks).decode("utf-8", "ignore")
-    s = re.sub(r"\s+", " ", s).strip()
-    return s or None
+        obj_stream[int(m.group(1))] = data
+    fonts = {}
+    for m in re.finditer(rb"(\d+)\s+0\s+obj(.*?)endobj", raw, re.S):
+        tu = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", m.group(2))
+        if tu and int(tu.group(1)) in obj_stream:
+            fonts[int(m.group(1))] = _parse_cmap(obj_stream[int(tu.group(1))])
+    name2font = {}
+    for m in re.finditer(rb"/(F[A-Za-z0-9]+)\s+(\d+)\s+0\s+R", raw):
+        obj = int(m.group(2))
+        if obj in fonts:
+            name2font.setdefault(m.group(1).decode("latin-1"), obj)
+
+    def decode_bytes(hb, font_obj):
+        if font_obj in fonts:
+            mp, w = fonts[font_obj]
+            out = []
+            if w == 2:
+                for i in range(0, len(hb) - 1, 2):
+                    out.append(mp.get((hb[i] << 8) | hb[i + 1], ""))
+            else:
+                for b in hb:
+                    out.append(mp.get(b, ""))
+            return "".join(out)
+        if hb.startswith(b"\xfe\xff"):
+            return hb[2:].decode("utf-16-be", "ignore")
+        try:
+            return hb.decode("utf-8")
+        except Exception:
+            return hb.decode("latin-1", "ignore")
+
+    def hex_bytes(g):
+        return bytes.fromhex(re.sub(rb"\s+", b"", g).decode("latin-1"))
+
+    tok = re.compile(
+        rb"/ActualText\s*<([0-9A-Fa-f\s]+)>|/ActualText\s*(\((?:\\.|[^\\()])*\))"
+        rb"|/(F[A-Za-z0-9]+)\s+[\d.]+\s+Tf|\[(.*?)\]\s*TJ|<([0-9A-Fa-f\s]+)>\s*Tj"
+        rb"|(\((?:\\.|[^\\()])*\))\s*Tj|\bEMC\b|\bT\*\b|[-.\d]+\s+[-.\d]+\s+Td\b", re.S)
+    out = []
+    for oid in sorted(obj_stream):
+        data = obj_stream[oid]
+        if b"beginbfchar" in data or b"beginbfrange" in data:
+            continue
+        if data.startswith(b"\xff\xd8"):
+            continue
+        if b"Tj" not in data and b"TJ" not in data:
+            continue
+        cur = None
+        suppress = 0
+        for m in tok.finditer(data):
+            if m.group(1) is not None or m.group(2) is not None:
+                if m.group(1) is not None:
+                    t = hex_bytes(m.group(1)).decode("utf-16-be", "ignore")
+                else:
+                    t = _pdf_unescape(m.group(2)).decode("utf-16-be", "ignore")
+                out.append(t)
+                suppress += 1
+            elif m.group(3) is not None:
+                cur = name2font.get(m.group(3).decode("latin-1"))
+            elif m.group(0) == b"EMC":
+                suppress = 0
+            elif m.group(0) == b"T*":
+                out.append("\n")
+            elif m.group(4) is not None:
+                if suppress:
+                    continue
+                parts = []
+                for t2 in re.finditer(rb"<([0-9A-Fa-f\s]+)>|\((?:\\.|[^\\()])*\)|(-?\d+(?:\.\d+)?)", m.group(4)):
+                    if t2.group(1) is not None:
+                        parts.append(decode_bytes(hex_bytes(t2.group(1)), cur))
+                    elif t2.group(2) is not None:
+                        try:
+                            if float(t2.group(2)) <= -150:
+                                parts.append(" ")
+                        except Exception:
+                            pass
+                    else:
+                        parts.append(decode_bytes(_pdf_unescape(t2.group(0)), cur))
+                out.append("".join(parts))
+            elif m.group(5) is not None:
+                if suppress:
+                    continue
+                out.append(decode_bytes(hex_bytes(m.group(5)), cur))
+            elif m.group(6) is not None:
+                if suppress:
+                    continue
+                out.append(decode_bytes(_pdf_unescape(m.group(6)), cur))
+            elif m.group(0).endswith(b"Td"):
+                nums = re.findall(rb"[-.\d]+", m.group(0))
+                if len(nums) >= 2:
+                    try:
+                        if float(nums[1]) != 0:
+                            out.append("\n")
+                    except Exception:
+                        pass
+        out.append("\n")
+    s = "".join(out).replace("\ufeff", "")
+    s = "".join(ch for ch in s if ch in "\n\t" or (ord(ch) >= 0x20 and ord(ch) != 0x7f))
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n", s).strip()
+    return s if len(s) >= 20 else None
 
 
 def extract_docx_text(b64):
